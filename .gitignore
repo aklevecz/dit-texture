@@ -1,0 +1,77 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual Environments
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+.venv/
+
+# PyTorch checkpoints and models
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Generated datasets and samples
+generated_dataset*/
+samples*/
+dtd/
+
+# Model checkpoints directory
+checkpoints/
+checkpoints_*/
+model/
+
+# Training logs and outputs
+*.csv
+*.log
+wandb/
+runs/
+
+# Test images and outputs
+test_*.png
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Claude Code
+.claude/
