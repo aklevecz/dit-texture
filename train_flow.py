@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 from torchvision import transforms
 from torchvision.utils import save_image
+from torchvision import models
 from PIL import Image
 import os
 from tqdm import tqdm
@@ -15,6 +16,71 @@ import copy
 
 from dit_texture_rope import DiT_Texture_RoPE
 from flow_matching import RectifiedFlow
+
+
+class PerceptualLoss(torch.nn.Module):
+    """VGG-based perceptual loss for texture quality"""
+    def __init__(self, device):
+        super().__init__()
+        vgg = models.vgg16(weights=models.VGG16_Weights.IMAGENET1K_V1).features.eval()
+        
+        # Extract specific layers for multi-scale features
+        self.slice1 = torch.nn.Sequential()
+        self.slice2 = torch.nn.Sequential()
+        self.slice3 = torch.nn.Sequential()
+        self.slice4 = torch.nn.Sequential()
+        
+        for x in range(4):  # relu1_2
+            self.slice1.add_module(str(x), vgg[x])
+        for x in range(4, 9):  # relu2_2
+            self.slice2.add_module(str(x), vgg[x])
+        for x in range(9, 16):  # relu3_3
+            self.slice3.add_module(str(x), vgg[x])
+        for x in range(16, 23):  # relu4_3
+            self.slice4.add_module(str(x), vgg[x])
+        
+        # Move slices to device
+        self.slice1 = self.slice1.to(device)
+        self.slice2 = self.slice2.to(device)
+        self.slice3 = self.slice3.to(device)
+        self.slice4 = self.slice4.to(device)
+        
+        # Freeze parameters
+        for param in self.parameters():
+            param.requires_grad = False
+        
+        # VGG normalization - register on correct device
+        self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1))
+        self.register_buffer('std', torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1))
+    
+    def normalize(self, x):
+        # Convert from [-1, 1] to [0, 1]
+        x = (x + 1) / 2
+        # Apply ImageNet normalization
+        return (x - self.mean) / self.std
+    
+    def forward(self, x, y):
+        x = self.normalize(x)
+        y = self.normalize(y)
+        
+        x_relu1 = self.slice1(x)
+        x_relu2 = self.slice2(x_relu1)
+        x_relu3 = self.slice3(x_relu2)
+        x_relu4 = self.slice4(x_relu3)
+        
+        y_relu1 = self.slice1(y)
+        y_relu2 = self.slice2(y_relu1)
+        y_relu3 = self.slice3(y_relu2)
+        y_relu4 = self.slice4(y_relu3)
+        
+        # Multi-scale loss with different weights
+        loss = 0
+        loss += F.mse_loss(x_relu1, y_relu1) * 1.0
+        loss += F.mse_loss(x_relu2, y_relu2) * 1.0
+        loss += F.mse_loss(x_relu3, y_relu3) * 1.0
+        loss += F.mse_loss(x_relu4, y_relu4) * 0.5
+        
+        return loss
 
 
 class EMA:
@@ -89,31 +155,35 @@ def main():
     CONFIG = {
         # Model
         'img_size': 256,
-        'patch_size': 8,         # Revert to 8 for speed
+        'patch_size': 16,         # Larger patches for better pattern learning
         'in_channels': 3,
-        'hidden_size': 512,
+        'hidden_size': 512,       # Back to 512 for capacity
         'depth': 12,
         'num_heads': 8,
         'mlp_ratio': 4.0,
         'num_classes': 47,
-        'window_size': 8,        # 8x8 patches per window
+        'window_size': 8,        # 8x8 patches per window (128x128 pixels)
 
         # Training
-        'batch_size': 32,        # Increase batch size (patch 8 uses less memory)
-        'learning_rate': 1e-4,
+        'batch_size': 32,        # Increase batch size (patch 16 uses less memory)
+        'learning_rate': 1e-3,
         'max_epochs': 2000000,
         'grad_clip': 1.0,
         'mixed_precision': True,
         'ema_decay': 0.9999,
+        
+        # Perceptual Loss
+        'use_perceptual_loss': True,
+        'perceptual_weight': 0.1,  # Weight for perceptual loss
 
         # Data
         'data_path': 'dtd',
         'num_images_per_class': None,
 
         # Checkpointing
-        'checkpoint_dir': 'checkpoints_windowed_fast', # New dir
+        'checkpoint_dir': 'checkpoints_windowed_fast2', # New dir
         'save_every': 10000,     # Save more frequently (every ~1.5 hours)
-        'sample_every': 5000,
+        'sample_every': 1000,
         'sample_size': 16,
     }
 
@@ -146,6 +216,15 @@ def main():
 
     # EMA
     ema = EMA(model, decay=CONFIG['ema_decay'])
+    
+    # ========================================
+    # Perceptual Loss
+    # ========================================
+    perceptual_loss = None
+    if CONFIG['use_perceptual_loss']:
+        print("\nInitializing perceptual loss (VGG16)...")
+        perceptual_loss = PerceptualLoss(device)
+        print("Perceptual loss initialized")
 
     # ========================================
     # Flow Matching
@@ -233,7 +312,26 @@ def main():
         with torch.cuda.amp.autocast(enabled=CONFIG['mixed_precision']):
             # Model predicts velocity
             v_pred = model(xt, t, y)
-            loss = F.mse_loss(v_pred, vt)
+            
+            # MSE loss on velocity
+            mse_loss = F.mse_loss(v_pred, vt)
+            
+            # Perceptual loss on predicted x0
+            if CONFIG['use_perceptual_loss'] and perceptual_loss is not None:
+                # Reconstruct predicted x0 from velocity
+                # x0_pred = xt - t * v_pred (approximate)
+                t_expand = t.view(-1, 1, 1, 1)
+                x0_pred = xt - t_expand * v_pred
+                
+                # Only compute perceptual loss on less noisy samples
+                mask = t < 0.1  # Only for t < 0.5
+                if mask.any():
+                    perc_loss = perceptual_loss(x0_pred[mask], x0[mask])
+                    loss = mse_loss + CONFIG['perceptual_weight'] * perc_loss
+                else:
+                    loss = mse_loss
+            else:
+                loss = mse_loss
 
         # Backward
         optimizer.zero_grad()
